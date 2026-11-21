@@ -47,6 +47,22 @@
   .ts { color: var(--muted); margin-right: 8px; }
   .hint { color: var(--muted); font-size: 12px; }
   .err { color: var(--bad); font-size: 12px; min-height: 16px; }
+  .grid2 { display:grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  @media (max-width: 760px) { .grid2 { grid-template-columns: 1fr; } }
+  .kv { display:grid; grid-template-columns: 90px 1fr; gap: 4px 8px; font-size:13px; }
+  .kv dt { color: var(--muted); }
+  .kv dd { margin: 0; font-family: ui-monospace, monospace; }
+  .p-draft { background:#8250df; } .p-passed { background:var(--ok); }
+  .p-failed { background:var(--bad); } .p-running { background:#1f6feb; }
+  .p-pending, .p-superseded { background:var(--muted); }
+  .p-published { background:#1a7f37; } .p-stale { background:#9a6700; }
+  .badge-ver { display:inline-block; background:#1f6feb; color:#fff; border-radius:10px;
+               padding:1px 9px; font-size:12px; margin-left:6px; }
+  .field { margin: 6px 0; font-size: 13px; }
+  .field label { display:inline-block; width: 150px; color: var(--muted); }
+  .field input[type=text] { width: 260px; padding: 4px 6px; border:1px solid var(--line);
+                            border-radius:4px; }
+  .mono { font-family: ui-monospace, monospace; }
 </style>
 </head>
 <body>
@@ -76,6 +92,37 @@
     <button class="primary" onclick="post('/api/confirm',{result:'restarted'})">确认已重启 → 继续检查</button>
     <button class="danger" onclick="post('/api/confirm',{result:'not_restarted'})">确认未重启 → 按设置重试</button>
     <div class="hint">确认未重启且无剩余重试时，演练以失败结束。</div>
+  </div>
+
+  <div class="card">
+    <h2>探测策略 <span class="badge-ver" id="active-ver">生效版本 -</span></h2>
+    <div class="grid2">
+      <div>
+        <h3 style="font-size:13px;margin:4px 0">当前生效策略（示例应用使用）</h3>
+        <dl class="kv" id="active-policy"></dl>
+        <div class="hint">示例应用仅使用已发布版本；草稿与预检不会改变它的行为。</div>
+      </div>
+      <div>
+        <h3 style="font-size:13px;margin:4px 0">策略草稿 <span id="draft-rev" class="hint"></span></h3>
+        <div class="field"><label>探测键</label><input type="text" id="pd-key" maxlength="128"></div>
+        <div class="field"><label>值前缀</label><input type="text" id="pd-prefix" maxlength="64"></div>
+        <div class="field"><label>读回必须相等</label>
+          <input type="checkbox" id="pd-equal"> <span class="hint">不勾选时只要求读回值以该前缀开头</span></div>
+        <button id="btn-draft-save" onclick="saveDraft()">保存草稿</button>
+        <button class="primary" id="btn-preflight" onclick="startPreflight()">发起预检</button>
+        <div class="hint">演练运行中不可改草稿或发起预检；预检需缓存健康探测与示例应用读写回环均通过。</div>
+      </div>
+    </div>
+    <h3 style="font-size:13px;margin:12px 0 6px">预检记录（旧结果不会批准新草稿）</h3>
+    <table id="preflight-table">
+      <thead><tr><th>预检</th><th>草稿版本</th><th>演练代次</th><th>状态</th><th>阶段/详情</th><th>发起时间</th><th>操作</th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <h3 style="font-size:13px;margin:12px 0 6px">发布历史</h3>
+    <table id="version-table">
+      <thead><tr><th>版本</th><th>探测键</th><th>值前缀</th><th>读回相等</th><th>发布时间</th></tr></thead>
+      <tbody></tbody>
+    </table>
   </div>
 
   <div class="card">
@@ -140,6 +187,106 @@ function saveConfig(){
   post("/api/config", cfg);
 }
 
+function saveDraft(){
+  post("/api/policy/draft", {
+    key: document.getElementById("pd-key").value,
+    value_prefix: document.getElementById("pd-prefix").value,
+    require_equal: document.getElementById("pd-equal").checked
+  });
+}
+
+async function startPreflight(){
+  try{
+    const r = await fetch("/api/policy/preflight", {method:"POST",
+      headers:{"Content-Type":"application/json"}, body:"{}"});
+    const j = await r.json();
+    if(!r.ok) showErr(j.error || ("HTTP "+r.status)); else showErr("");
+  }catch(e){ showErr(String(e)); }
+  refresh();
+}
+
+async function publishPolicy(token){
+  if(!confirm("确认用该预检结果发布策略？发布后示例应用将改用新生效版本。")) return;
+  try{
+    const r = await fetch("/api/policy/publish", {method:"POST",
+      headers:{"Content-Type":"application/json"}, body:JSON.stringify({token})});
+    const j = await r.json();
+    if(!r.ok) showErr(j.error || ("HTTP "+r.status));
+    else showErr("");
+  }catch(e){ showErr(String(e)); }
+  refresh();
+}
+
+const PF_TEXT = {pending:"排队中", running:"预检中", passed:"已通过", failed:"未通过",
+                 superseded:"已作废", published:"已发布"};
+function pct(x){ return Number(x||0).toFixed(0) + "%"; }
+
+function renderPolicy(p){
+  const active = p.active, draft = p.draft;
+  document.getElementById("active-ver").textContent =
+    `生效版本 v${active.version}`;
+  document.getElementById("active-policy").innerHTML =
+    `<dt>探测键</dt><dd>${esc(active.key)}</dd>
+     <dt>值前缀</dt><dd>${esc(active.value_prefix)}</dd>
+     <dt>读回相等</dt><dd>${active.require_equal ? "必须相等" : "前缀匹配即可"}</dd>
+     <dt>发布时间</dt><dd>${active.published_at ? fmtTs(active.published_at) : "-"}</dd>`;
+  document.getElementById("draft-rev").textContent =
+    `（r${draft.revision}，与生效版本${samePolicy(draft, active) ? "一致" : "不同"}）`;
+
+  const editing = document.activeElement &&
+    ["pd-key","pd-prefix","pd-equal"].includes(document.activeElement.id || "");
+  const locked = ["running","paused","awaiting_confirm"].includes(lastState.run.state);
+  if(!editing){
+    document.getElementById("pd-key").value = draft.key;
+    document.getElementById("pd-prefix").value = draft.value_prefix;
+    document.getElementById("pd-equal").checked = !!draft.require_equal;
+  }
+  document.getElementById("pd-key").disabled = locked;
+  document.getElementById("pd-prefix").disabled = locked;
+  document.getElementById("pd-equal").disabled = locked;
+  document.getElementById("btn-draft-save").disabled = locked;
+  document.getElementById("btn-preflight").disabled = locked;
+
+  const pfBody = document.querySelector("#preflight-table tbody");
+  pfBody.innerHTML = "";
+  for(const f of (p.preflights || [])){
+    const status = f.stale ? "stale" : f.status;
+    const text = f.stale && f.status === "passed" ? "已失效（草稿/代次变化）"
+               : (PF_TEXT[f.status] || f.status);
+    const tr = document.createElement("tr");
+    const canPublish = !f.stale && f.status === "passed" && !locked;
+    tr.innerHTML = `<td class="mono">${esc(f.token)}</td>
+      <td>r${f.draft_revision}</td><td>g${f.generation}</td>
+      <td><span class="pill p-${status}">${text}</span></td>
+      <td>${esc(f.detail || f.stage || "")}</td>
+      <td>${fmtTs(f.started_at)}</td>
+      <td><button ${canPublish ? "" : "disabled"} onclick="publishPolicy('${esc(f.token)}')">发布</button></td>`;
+    pfBody.appendChild(tr);
+  }
+  if(!(p.preflights || []).length){
+    pfBody.innerHTML = `<tr><td colspan="7" class="hint">暂无预检记录</td></tr>`;
+  }
+
+  const vBody = document.querySelector("#version-table tbody");
+  vBody.innerHTML = "";
+  for(const v of (p.versions || [])){
+    const tr = document.createElement("tr");
+    tr.innerHTML = `<td>v${v.version}${v.version === active.version ? "（生效中）" : ""}</td>
+      <td class="mono">${esc(v.key)}</td><td class="mono">${esc(v.value_prefix)}</td>
+      <td>${v.require_equal ? "是" : "否"}</td><td>${fmtTs(v.published_at)}</td>`;
+    vBody.appendChild(tr);
+  }
+}
+
+function samePolicy(a, b){
+  return a.key === b.key && a.value_prefix === b.value_prefix
+    && !!a.require_equal === !!b.require_equal;
+}
+function esc(s){
+  return String(s == null ? "" : s).replace(/[&<>"']/g,
+    c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+
 function render(s){
   lastState = s;
   const run = s.run;
@@ -152,6 +299,8 @@ function render(s){
   if(run.state === "paused")  sub = "已停止派发后续步骤与重试";
   b.className = "banner " + (STATE_CLASS[run.state] || "st-idle");
   b.innerHTML = text + (sub ? `<small>${sub}</small>` : "");
+
+  renderPolicy(s.policy);
 
   const runningLike = ["running","paused"].includes(run.state);
   document.getElementById("btn-start").disabled  = run.state !== "idle";

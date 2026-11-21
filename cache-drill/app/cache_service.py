@@ -20,7 +20,9 @@ PORT = int(os.environ.get("PORT", "9000"))
 
 STORE = {}
 RECORDS = {}  # attempt_id -> {"status": processing|restarted, "requested_at", "finished_at"}
-CFG = {"process_ms": int(os.environ.get("RESTART_PROCESS_MS", "2000"))}
+CFG = {"process_ms": int(os.environ.get("RESTART_PROCESS_MS", "2000")),
+       # 测试钩子：延迟/失败健康探测与读写，用于验证预检失败与迟到作废
+       "slow_probe_ms": 0, "fail_probe": 0}
 LOCK = threading.Lock()
 
 
@@ -56,12 +58,24 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         q = parse_qs(u.query)
         if u.path == "/health":
-            if q.get("fail") == ["1"]:
+            with LOCK:
+                slow = CFG.get("slow_probe_ms", 0)
+                fail_probe = CFG.get("fail_probe", 0)
+            if slow:
+                time.sleep(slow / 1000.0)
+            if q.get("fail") == ["1"] or fail_probe:
                 return self._send(500, {"status": "injected_failure"})
             with LOCK:
                 n = len(STORE)
             return self._send(200, {"status": "ok", "keys": n})
         if u.path == "/get":
+            with LOCK:
+                slow = CFG.get("slow_probe_ms", 0)
+                fail_probe = CFG.get("fail_probe", 0)
+            if slow:
+                time.sleep(slow / 1000.0)
+            if fail_probe:
+                return self._send(500, {"status": "injected_failure"})
             key = (q.get("key") or [""])[0]
             with LOCK:
                 if key in STORE:
@@ -85,6 +99,10 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         body = self._body()
         if u.path == "/set":
+            with LOCK:
+                fail_probe = CFG.get("fail_probe", 0)
+            if fail_probe:
+                return self._send(500, {"status": "injected_failure"})
             key, value = str(body.get("key", "")), str(body.get("value", ""))
             with LOCK:
                 STORE[key] = value
@@ -107,6 +125,10 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/config":
             if "process_ms" in body:
                 CFG["process_ms"] = int(body["process_ms"])
+            if "slow_probe_ms" in body:
+                CFG["slow_probe_ms"] = max(0, int(body["slow_probe_ms"]))
+            if "fail_probe" in body:
+                CFG["fail_probe"] = 1 if body["fail_probe"] else 0
             return self._send(200, {"status": "ok", "cfg": CFG})
         return self._send(404, {"error": "not_found"})
 

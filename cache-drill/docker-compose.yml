@@ -15,8 +15,12 @@ services:
     environment:
       PORT: "9001"
       CACHE_URL: http://cache:9000
+      # 示例应用从编排器拉取“已生效”策略（草稿不直接影响它）
+      ORCH_URL: http://orchestrator:8080
+      POLICY_REFRESH_SECONDS: "1"
     depends_on:
       - cache
+      - orchestrator
     ports:
       - "9001:9001"
 

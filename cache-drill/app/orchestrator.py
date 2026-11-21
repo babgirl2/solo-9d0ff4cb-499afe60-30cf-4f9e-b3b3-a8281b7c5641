@@ -18,15 +18,18 @@
 - 状态持久化在 SQLite，刷新页面或重复点击不会重做已完成的动作。
 仅使用标准库。
 """
+import hashlib
 import json
 import os
+import re
 import sqlite3
 import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlencode
 
 CACHE_URL = os.environ.get("CACHE_URL", "http://127.0.0.1:9000").rstrip("/")
 APP_URL = os.environ.get("APP_URL", "http://127.0.0.1:9001").rstrip("/")
@@ -52,6 +55,20 @@ DEFAULT_CONFIG = {
 # 重启回执超时后，向缓存服务查询“本次结果”的次数与间隔
 RESULT_QUERY_TIMES = 3
 RESULT_QUERY_INTERVAL = 0.8
+
+# ---------------------------------------------------------------- 探测策略
+# 示例应用始终只使用“已生效”策略。草稿与预检结果单独存放，发布才切换生效版本。
+KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+VALUE_PREFIX_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,64}$")
+POLICY_DEFAULT = {"key": "drill-probe", "value_prefix": "probe-",
+                  "require_equal": True}
+# 这些状态下演练仍在使用当前生效策略，禁止改草稿/预检/发布
+POLICY_LOCKED_STATES = ("running", "paused", "awaiting_confirm")
+
+
+def _policy_locked(run=None):
+    run = run or get_run()
+    return run["state"] in POLICY_LOCKED_STATES
 
 _db_lock = threading.Lock()
 
@@ -96,12 +113,62 @@ def init_db():
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           ts REAL NOT NULL, kind TEXT NOT NULL, message TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS policy_active (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          version INTEGER NOT NULL,
+          key TEXT NOT NULL, value_prefix TEXT NOT NULL,
+          require_equal INTEGER NOT NULL,
+          published_at REAL NOT NULL, publish_seq INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS policy_draft (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          revision INTEGER NOT NULL,
+          key TEXT NOT NULL, value_prefix TEXT NOT NULL,
+          require_equal INTEGER NOT NULL,
+          updated_at REAL NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS policy_preflight (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          token TEXT NOT NULL UNIQUE,
+          draft_revision INTEGER NOT NULL,
+          draft_hash TEXT NOT NULL,
+          generation INTEGER NOT NULL,
+          status TEXT NOT NULL,
+          stage TEXT,
+          detail TEXT,
+          started_at REAL NOT NULL, finished_at REAL
+        );
+        CREATE TABLE IF NOT EXISTS policy_versions (
+          version INTEGER PRIMARY KEY,
+          key TEXT NOT NULL, value_prefix TEXT NOT NULL,
+          require_equal INTEGER NOT NULL,
+          published_at REAL NOT NULL, publish_seq INTEGER NOT NULL
+        );
         """)
         if c.execute("SELECT COUNT(*) AS n FROM run").fetchone()["n"] == 0:
             c.execute(
                 "INSERT INTO run(id, generation, state, verdict, config_json, updated_at)"
                 " VALUES (1, 0, 'idle', NULL, ?, ?)",
                 (json.dumps(DEFAULT_CONFIG), time.time()))
+        # 初始策略作为 1 版生效；示例应用启动后会自动拉取并应用。
+        c.execute("INSERT OR IGNORE INTO policy_active"
+                  "(id, version, key, value_prefix, require_equal, published_at, publish_seq)"
+                  " VALUES (1, 1, ?, ?, ?, ?, 0)",
+                  (POLICY_DEFAULT["key"], POLICY_DEFAULT["value_prefix"],
+                   1 if POLICY_DEFAULT["require_equal"] else 0, time.time()))
+        c.execute("INSERT OR IGNORE INTO policy_draft"
+                  "(id, revision, key, value_prefix, require_equal, updated_at)"
+                  " VALUES (1, 0, ?, ?, ?, ?)",
+                  (POLICY_DEFAULT["key"], POLICY_DEFAULT["value_prefix"],
+                   1 if POLICY_DEFAULT["require_equal"] else 0, time.time()))
+        row = c.execute("SELECT * FROM policy_active WHERE id=1").fetchone()
+        if row and c.execute("SELECT COUNT(*) AS n FROM policy_versions"
+                             ).fetchone()["n"] == 0:
+            c.execute("INSERT OR IGNORE INTO policy_versions"
+                      "(version, key, value_prefix, require_equal, published_at, publish_seq)"
+                      " VALUES (?,?,?,?,?,?)",
+                      (row["version"], row["key"], row["value_prefix"],
+                       row["require_equal"], row["published_at"], row["publish_seq"]))
         # 编排器若在中途重启，运行中的演练安全地转为“已暂停”，由值班员手动恢复
         c.execute("UPDATE run SET state='paused' WHERE state='running'")
         # 中断的尝试标记为 interrupted，遗留“执行中”的步骤退回“待派发”，
@@ -165,8 +232,28 @@ def full_state():
         steps = [dict(r) for r in c.execute("SELECT * FROM steps ORDER BY idx")]
         attempts = [dict(r) for r in c.execute("SELECT * FROM attempts ORDER BY id")]
         events = [dict(r) for r in c.execute("SELECT * FROM events ORDER BY id")]
+        active = c.execute("SELECT * FROM policy_active WHERE id=1").fetchone()
+        draft = c.execute("SELECT * FROM policy_draft WHERE id=1").fetchone()
+        preflights = [dict(r) for r in c.execute(
+            "SELECT * FROM policy_preflight ORDER BY id DESC LIMIT 6")]
+        versions = [dict(r) for r in c.execute(
+            "SELECT * FROM policy_versions ORDER BY version DESC LIMIT 20")]
+    active = dict(active)
+    draft = dict(draft)
+    active["require_equal"] = bool(active["require_equal"])
+    draft["require_equal"] = bool(draft["require_equal"])
+    draft["hash"] = policy_hash(_policy_fields(draft))
+    for p in preflights:
+        # 已发布的记录是历史事实，不再按当前草稿判定“失效”
+        p["stale"] = (p["status"] != "published" and
+                      _preflight_stale(p, draft["revision"], draft["hash"],
+                                       get_run()["generation"]))
+    for v in versions:
+        v["require_equal"] = bool(v["require_equal"])
     run = get_run()
     return {"run": run, "steps": steps, "attempts": attempts, "events": events,
+            "policy": {"active": active, "draft": draft,
+                       "preflights": preflights, "versions": versions},
             "server_time": time.time()}
 
 
@@ -442,6 +529,279 @@ def op_confirm(body):
     return 400, {"error": "result 须为 restarted 或 not_restarted"}
 
 
+# ---------------------------------------------------------------- 策略草稿 / 预检 / 发布
+
+class PolicyValidationError(ValueError):
+    pass
+
+
+class PublishConflict(Exception):
+    pass
+
+
+def validate_policy(body):
+    """校验并规范化一份策略；非法输入整体拒绝。"""
+    if not isinstance(body, dict):
+        raise PolicyValidationError("策略必须是 JSON 对象")
+    key = str(body.get("key", "")).strip()
+    prefix = str(body.get("value_prefix", "")).strip()
+    equal = body.get("require_equal")
+    if not KEY_RE.match(key):
+        raise PolicyValidationError(
+            "探测键须为 1~128 位字母/数字/._:/-，且不能以符号开头")
+    if not VALUE_PREFIX_RE.match(prefix):
+        raise PolicyValidationError("值前缀须为 1~64 位字母/数字/._:/-")
+    if not isinstance(equal, bool):
+        raise PolicyValidationError("require_equal 必须是布尔值")
+    return {"key": key, "value_prefix": prefix, "require_equal": equal}
+
+
+def policy_hash(policy):
+    raw = json.dumps(policy, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _policy_fields(row):
+    """从草稿/生效行中取出参与哈希与校验的三个字段。"""
+    return {"key": row["key"], "value_prefix": row["value_prefix"],
+            "require_equal": bool(row["require_equal"])}
+
+
+def get_policy_draft():
+    with _db_lock, _connect() as c:
+        row = dict(c.execute("SELECT * FROM policy_draft WHERE id=1").fetchone())
+    row["require_equal"] = bool(row["require_equal"])
+    return row
+
+
+def get_active_policy():
+    with _db_lock, _connect() as c:
+        row = dict(c.execute("SELECT * FROM policy_active WHERE id=1").fetchone())
+    row["require_equal"] = bool(row["require_equal"])
+    return row
+
+
+def op_policy_draft(body):
+    """保存草稿。若探测键/前缀/相等要求任一变化则 revision+1，
+    并在同一事务内把进行中的预检作废，避免旧结果批准新草稿。"""
+    if _policy_locked():
+        return 409, {"error": f"演练进行中（{get_run()['state']}）不可修改策略草稿"}
+    policy = validate_policy(body)
+    h = policy_hash(policy)
+    with _db_lock, _connect() as c:
+        cur = dict(c.execute("SELECT * FROM policy_draft WHERE id=1").fetchone())
+        old = {"key": cur["key"], "value_prefix": cur["value_prefix"],
+               "require_equal": bool(cur["require_equal"])}
+        changed = old != policy
+        revision = cur["revision"] + (1 if changed else 0)
+        c.execute("UPDATE policy_draft SET revision=?, key=?, value_prefix=?,"
+                  " require_equal=?, updated_at=? WHERE id=1",
+                  (revision, policy["key"], policy["value_prefix"],
+                   1 if policy["require_equal"] else 0, time.time()))
+        if changed:
+            c.execute("UPDATE policy_preflight SET status='superseded',"
+                      " finished_at=?, detail='草稿已变更，结果作废'"
+                      " WHERE status IN ('running','passed')", (time.time(),))
+    if changed:
+        log_event("policy", f"策略草稿已修改（r{revision}）：键 {policy['key']}，"
+                            f"前缀 {policy['value_prefix']}，"
+                            f"{'要求' if policy['require_equal'] else '不要求'}读回相等")
+    else:
+        log_event("policy", "策略草稿内容未变，版本号与既有预检保持不变")
+    return 200, {"status": "ok", "draft": get_policy_draft(),
+                 "changed": changed, "hash": h}
+
+
+def _preflight_stale(preflight, draft_revision, draft_hash, generation):
+    """预检结果是否已不再对应当前草稿与本轮演练代次。"""
+    if preflight["draft_revision"] != draft_revision:
+        return True
+    if preflight["draft_hash"] != draft_hash:
+        return True
+    # 演练代次只在一次完整演练生命周期内不变；预检发起后若重置/重开，
+    # 演练代次变化，旧结果同样不得用于发布。
+    return preflight["generation"] != generation
+
+
+def _cas_preflight(token, statuses, status, stage, detail, finished=True):
+    """仅当预检处于允许的状态时落定，返回是否成功。"""
+    placeholders = ",".join("?" for _ in statuses)
+    with _db_lock, _connect() as c:
+        cur = c.execute(
+            f"UPDATE policy_preflight SET status=?, stage=?, detail=?, finished_at=?"
+            f" WHERE token=? AND status IN ({placeholders})",
+            (status, stage, detail,
+             time.time() if finished else None, token, *statuses))
+        return cur.rowcount == 1
+
+
+def _probe_policy_once(policy):
+    """用草稿对缓存/示例应用做一次实际探测；不写入生效策略。"""
+    url = APP_URL + "/probe?" + urlencode({
+        "key": policy["key"],
+        "value_prefix": policy["value_prefix"],
+        "require_equal": "1" if policy["require_equal"] else "0",
+    })
+    status, body = http_json("GET", url, timeout=3.0)
+    ok = status == 200 and body.get("status") == "ok"
+    return ok, body
+
+
+def _run_preflight(token, policy, draft_revision, draft_hash, generation):
+    """版本化预检：两轮健康探测 + 两轮应用读写回环。
+    每轮结束前用 CAS 校验草稿版本、草稿哈希和演练代次；
+    任何一次变化都作废旧预检（status=superseded），绝不批准发布。"""
+    active = get_active_policy()
+    with _db_lock, _connect() as c:
+        cur = c.execute(
+            "UPDATE policy_preflight SET status='running', stage='checks',"
+            " detail='开始预检', started_at=? WHERE token=? AND status='pending'",
+            (time.time(), token))
+        if cur.rowcount != 1:
+            # 已被新发起的预检/草稿变更作废，或已被并发处理，不再执行
+            log_event("policy", f"预检 {token} 启动前已被取代，跳过")
+            return
+        # 同一时刻只允许一个新预检在跑；只取代更早的记录，
+        # 避免迟到的旧线程把更新、已通过的预检误作废。
+        c.execute("UPDATE policy_preflight SET status='superseded', finished_at=?,"
+                  " detail='已被更新的预检取代'"
+                  " WHERE status IN ('running','passed')"
+                  " AND id < (SELECT id FROM policy_preflight WHERE token=?)",
+                  (time.time(), token))
+    log_event("policy", f"预检开始（草稿 r{draft_revision}，演练代次 {generation}）")
+
+    checks = ["缓存健康探测", "应用读写回环"] * 2
+    for i, label in enumerate(checks, 1):
+        # 每轮开始前先核对草稿/代次，避免在已变化的上下文里继续跑
+        cur = get_policy_draft()
+        if (cur["revision"] != draft_revision
+                or policy_hash(_policy_fields(cur)) != draft_hash
+                or get_run()["generation"] != generation):
+            if _cas_preflight(token, ("running",), "superseded", "stale",
+                              "草稿或演练代次已变化，预检作废", finished=True):
+                log_event("policy", f"预检 {token} 作废：草稿或演练代次已变化")
+            return
+        try:
+            if i % 2 == 1:
+                status, body = http_json("GET", CACHE_URL + "/health", timeout=3.0)
+                ok = status == 200
+                detail = f"健康探测 HTTP {status}"
+            else:
+                ok, body = _probe_policy_once(policy)
+                detail = (f"应用回环 {body.get('status', '?')}，"
+                          f"写入前缀 {policy['value_prefix']}")
+        except Exception as e:
+            ok, detail = False, f"{label} 异常: {e}"
+        if not ok:
+            if _cas_preflight(token, ("running",), "failed", "checks",
+                              f"第 {i}/4 项 {label} 失败：{detail}"):
+                log_event("policy", f"预检失败（第 {i}/4 项）：{detail}")
+            return
+        with _db_lock, _connect() as c:
+            c.execute("UPDATE policy_preflight SET stage=?, detail=? WHERE token=?"
+                      " AND status='running'",
+                      (f"checks:{i}/4", f"第 {i}/4 项 {label} 通过", token))
+
+    # 全部通过后再做一次最终校验，然后 CAS 落定为 passed
+    cur = get_policy_draft()
+    changed = (cur["revision"] != draft_revision
+               or policy_hash(_policy_fields(cur)) != draft_hash
+               or get_run()["generation"] != generation)
+    if changed:
+        if _cas_preflight(token, ("running",), "superseded", "stale",
+                          "预检结束时草稿或演练代次已变化，结果作废"):
+            log_event("policy", f"预检 {token} 作废：批准前校验未通过")
+        return
+    if _cas_preflight(token, ("running",), "passed", "done",
+                      f"全部 4 项通过；目标版本 v{active['version'] + 1}"):
+        log_event("policy", f"预检通过（草稿 r{draft_revision}），可发布为 v"
+                            f"{active['version'] + 1}")
+
+
+def op_policy_preflight():
+    if _policy_locked():
+        return 409, {"error": f"演练进行中（{get_run()['state']}）不可发起预检"}
+    draft = get_policy_draft()
+    policy = {"key": draft["key"], "value_prefix": draft["value_prefix"],
+              "require_equal": draft["require_equal"]}
+    h = policy_hash(policy)
+    gen = get_run()["generation"]
+    token = uuid.uuid4().hex[:16]
+    with _db_lock, _connect() as c:
+        c.execute("UPDATE policy_preflight SET status='superseded', finished_at=?,"
+                  " detail='被新发起的预检取代'"
+                  " WHERE status IN ('running','passed')", (time.time(),))
+        c.execute("INSERT INTO policy_preflight(token, draft_revision, draft_hash,"
+                  " generation, status, stage, detail, started_at)"
+                  " VALUES (?,?,?,?,'pending','queued','排队中',?)",
+                  (token, draft["revision"], h, gen, time.time()))
+    threading.Thread(target=_run_preflight, daemon=True,
+                     args=(token, policy, draft["revision"], h, gen)).start()
+    log_event("preflight", f"已发起预检 {token}（草稿 r{draft['revision']}，"
+                           f"演练代次 {gen}）")
+    return 200, {"status": "started", "token": token,
+                 "draft_revision": draft["revision"], "generation": gen}
+
+
+def op_policy_publish(body):
+    token = str((body or {}).get("token", ""))
+    if _policy_locked():
+        return 409, {"error": f"演练进行中（{get_run()['state']}）不可发布策略"}
+    draft = get_policy_draft()
+    h = policy_hash(_policy_fields(draft))
+    gen = get_run()["generation"]
+    try:
+        with _db_lock, _connect() as c:
+            p = c.execute("SELECT * FROM policy_preflight WHERE token=?",
+                          (token,)).fetchone()
+            if not p:
+                return 409, {"error": "预检不存在，请重新预检"}
+            p = dict(p)
+            if p["draft_revision"] != draft["revision"]:
+                return 409, {"error": "草稿版本已变化，请重新预检"}
+            if p["draft_hash"] != h:
+                return 409, {"error": "草稿内容已变化，请重新预检"}
+            if p["generation"] != gen:
+                return 409, {"error": "演练代次已变化，请重新预检"}
+            if p["status"] != "passed":
+                return 409, {"error": f"预检状态为 {p['status']}，未通过不得发布"}
+            active = dict(c.execute("SELECT * FROM policy_active WHERE id=1").fetchone())
+            new_version = active["version"] + 1
+            now = time.time()
+            # 先在事务内锁定预检结果：仅当仍为 passed 时可消费；
+            # 后续任何冲突都抛异常回滚，生效策略保持原样。
+            cur = c.execute(
+                "UPDATE policy_preflight SET status='published', finished_at=?,"
+                " detail=? WHERE token=? AND status='passed'",
+                (now, f"已发布为 v{new_version}", token))
+            if cur.rowcount != 1:
+                raise PublishConflict("预检已被并发发布使用，请重新预检")
+            # CAS：仅当生效版本未被其他发布更新时才切换
+            cur = c.execute(
+                "UPDATE policy_active SET version=?, key=?, value_prefix=?,"
+                " require_equal=?, published_at=?, publish_seq=publish_seq+1"
+                " WHERE id=1 AND version=?", (new_version, draft["key"],
+                draft["value_prefix"], 1 if draft["require_equal"] else 0, now,
+                active["version"]))
+            if cur.rowcount != 1:
+                raise PublishConflict("生效版本已被其他发布更新，请刷新后重试")
+            c.execute("INSERT INTO policy_versions(version, key, value_prefix,"
+                      " require_equal, published_at, publish_seq) VALUES (?,?,?,?,?,?)",
+                      (new_version, draft["key"], draft["value_prefix"],
+                       1 if draft["require_equal"] else 0, now,
+                       active["publish_seq"] + 1))
+    except PublishConflict as e:
+        log_event("policy", f"策略发布失败（已回滚）：{e}")
+        return 409, {"error": str(e)}
+    log_event("policy", f"策略发布成功：v{active['version']} → v{new_version}；"
+                        f"键 {draft['key']}，前缀 {draft['value_prefix']}，"
+                        f"{'要求' if draft['require_equal'] else '不要求'}读回相等")
+    return 200, {"status": "published", "version": new_version,
+                 "policy": {"key": draft["key"],
+                            "value_prefix": draft["value_prefix"],
+                            "require_equal": draft["require_equal"]}}
+
+
 # ---------------------------------------------------------------- HTTP 接口
 
 class Handler(BaseHTTPRequestHandler):
@@ -477,6 +837,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/state":
             return self._send(200, full_state())
+        if path == "/api/policy/active":
+            active = get_active_policy()
+            return self._send(200, {"version": active["version"],
+                                    "policy": {"key": active["key"],
+                                               "value_prefix": active["value_prefix"],
+                                               "require_equal": active["require_equal"]},
+                                    "published_at": active["published_at"]})
         return self._send(404, {"error": "not_found"})
 
     def do_POST(self):
@@ -490,12 +857,17 @@ class Handler(BaseHTTPRequestHandler):
             "/api/config": lambda: op_config(body),
             "/api/chaos": lambda: op_chaos(body),
             "/api/confirm": lambda: op_confirm(body),
+            "/api/policy/draft": lambda: op_policy_draft(body),
+            "/api/policy/preflight": lambda: op_policy_preflight(),
+            "/api/policy/publish": lambda: op_policy_publish(body),
         }
         op = ops.get(path)
         if not op:
             return self._send(404, {"error": "not_found"})
         try:
             code, obj = op()
+        except PolicyValidationError as e:
+            code, obj = 400, {"error": str(e)}
         except Exception as e:
             code, obj = 500, {"error": str(e)}
         return self._send(code, obj)
