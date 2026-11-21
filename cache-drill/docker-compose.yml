@@ -1,0 +1,40 @@
+services:
+  cache:
+    build: .
+    command: ["python", "cache_service.py"]
+    environment:
+      PORT: "9000"
+      # 模拟一次重启实际生效所需毫秒数（回执在此时长后返回）
+      RESTART_PROCESS_MS: "2000"
+    ports:
+      - "9000:9000"
+
+  sample-app:
+    build: .
+    command: ["python", "sample_app.py"]
+    environment:
+      PORT: "9001"
+      CACHE_URL: http://cache:9000
+    depends_on:
+      - cache
+    ports:
+      - "9001:9001"
+
+  orchestrator:
+    build: .
+    command: ["python", "orchestrator.py"]
+    environment:
+      PORT: "8080"
+      CACHE_URL: http://cache:9000
+      APP_URL: http://sample-app:9001
+      DB_PATH: /data/drill.db
+    volumes:
+      - drill-data:/data
+    depends_on:
+      - cache
+      - sample-app
+    ports:
+      - "8080:8080"
+
+volumes:
+  drill-data:

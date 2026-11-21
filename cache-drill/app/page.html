@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>缓存重启恢复演练</title>
+<style>
+  :root { --ok:#1a7f37; --bad:#cf222e; --warn:#9a6700; --muted:#57606a; --line:#d0d7de; }
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+         margin: 0; background: #f6f8fa; color: #1f2328; }
+  header { background: #24292f; color: #fff; padding: 12px 20px; }
+  header h1 { font-size: 18px; margin: 0; }
+  main { max-width: 1080px; margin: 16px auto; padding: 0 16px; display: grid; gap: 14px; }
+  .card { background: #fff; border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; }
+  .card h2 { font-size: 15px; margin: 0 0 10px; }
+  .banner { font-size: 16px; font-weight: 600; padding: 10px 14px; border-radius: 8px; }
+  .banner small { font-weight: 400; margin-left: 8px; color: inherit; opacity: .8; }
+  .st-idle     { background:#eaeef2; }
+  .st-running  { background:#ddf4e4; }
+  .st-paused   { background:#fff8c5; }
+  .st-awaiting { background:#ffebe9; }
+  .st-success  { background:#1a7f37; color:#fff; }
+  .st-failed   { background:#cf222e; color:#fff; }
+  button { font-size: 13px; padding: 6px 12px; border: 1px solid var(--line); border-radius: 6px;
+           background: #f6f8fa; cursor: pointer; margin: 2px 4px 2px 0; }
+  button:hover:not(:disabled) { background: #eaeef2; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.primary { background: #1f6feb; border-color: #1f6feb; color: #fff; }
+  button.danger  { background: #cf222e; border-color: #cf222e; color: #fff; }
+  button.warn    { background: #9a6700; border-color: #9a6700; color: #fff; }
+  .armed { display:inline-block; font-size:12px; color:#9a6700; border:1px dashed #9a6700;
+           border-radius: 10px; padding: 1px 8px; margin-left: 6px; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; }
+  th, td { border: 1px solid var(--line); padding: 5px 8px; text-align: left; }
+  th { background: #f6f8fa; }
+  input[type=number] { width: 64px; padding: 3px 5px; border: 1px solid var(--line); border-radius: 4px; }
+  .pill { display:inline-block; min-width: 52px; text-align:center; font-size:12px;
+          border-radius: 10px; padding: 1px 8px; color:#fff; background: var(--muted); }
+  .p-pending { background:#6e7781; } .p-running { background:#1f6feb; }
+  .p-success { background:var(--ok); } .p-failed { background:var(--bad); }
+  .p-waiting { background:var(--warn); }
+  #confirm-panel { border: 2px solid var(--warn); background: #fff8c5; }
+  #events { max-height: 300px; overflow-y: auto; font-family: ui-monospace, monospace;
+            font-size: 12.5px; line-height: 1.7; }
+  #events div { border-bottom: 1px dashed #eaeef2; padding: 1px 0; }
+  .ts { color: var(--muted); margin-right: 8px; }
+  .hint { color: var(--muted); font-size: 12px; }
+  .err { color: var(--bad); font-size: 12px; min-height: 16px; }
+</style>
+</head>
+<body>
+<header><h1>缓存重启恢复演练 · 值班确认台</h1></header>
+<main>
+  <div id="banner" class="banner st-idle">加载中…</div>
+  <div class="err" id="err"></div>
+
+  <div class="card">
+    <h2>演练控制</h2>
+    <button class="primary" id="btn-start" onclick="post('/api/start')">开始演练</button>
+    <button id="btn-pause" onclick="post('/api/pause')">暂停</button>
+    <button id="btn-resume" onclick="post('/api/resume')">恢复</button>
+    <button class="danger" id="btn-reset" onclick="if(confirm('重置将清空本轮记录，确认？'))post('/api/reset')">重置</button>
+    <span class="hint">刷新页面或重复点击不会重做已完成的动作；只有“重置”会清空重来。</span>
+    <div style="margin-top:8px">
+      故障注入（一次性，作用于下一次派发）：
+      <button class="warn" id="btn-chaos-fail" onclick="post('/api/chaos',{type:'fail'})">下一步失败</button>
+      <button class="warn" id="btn-chaos-delay" onclick="post('/api/chaos',{type:'delay'})">下一步回执延迟</button>
+      <span id="armed"></span>
+    </div>
+  </div>
+
+  <div class="card" id="confirm-panel" style="display:none">
+    <h2>⚠ 重启结果待确认</h2>
+    <div id="confirm-info" style="margin-bottom:8px"></div>
+    <button class="primary" onclick="post('/api/confirm',{result:'restarted'})">确认已重启 → 继续检查</button>
+    <button class="danger" onclick="post('/api/confirm',{result:'not_restarted'})">确认未重启 → 按设置重试</button>
+    <div class="hint">确认未重启且无剩余重试时，演练以失败结束。</div>
+  </div>
+
+  <div class="card">
+    <h2>步骤配置（超时秒 / 重试次数，空闲时可改）</h2>
+    <table id="config-table">
+      <thead><tr><th>步骤</th><th>超时(s)</th><th>重试次数</th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <div style="margin-top:8px">
+      <button id="btn-save-config" onclick="saveConfig()">保存配置</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>步骤状态</h2>
+    <table id="steps-table">
+      <thead><tr><th>#</th><th>步骤</th><th>状态</th><th>已用重试/上限</th><th>超时(s)</th><th>最近详情</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>实际完成顺序（含每次尝试与重试）</h2>
+    <div id="events"></div>
+  </div>
+</main>
+<script>
+const STEP_ORDER = ["health_pre","access_pre","restart","health_post","access_post"];
+const STEP_NAMES = {health_pre:"缓存健康探测（重启前）", access_pre:"应用访问缓存（重启前）",
+  restart:"模拟重启缓存", health_post:"缓存健康探测（重启后）", access_post:"应用访问缓存（重启后）"};
+const STATE_TEXT = {idle:"空闲", running:"运行中", paused:"已暂停",
+  awaiting_confirm:"待确认", success:"已恢复", failed:"失败"};
+const STATE_CLASS = {idle:"st-idle", running:"st-running", paused:"st-paused",
+  awaiting_confirm:"st-awaiting", success:"st-success", failed:"st-failed"};
+const STEP_STATUS = {pending:"待派发", running:"执行中", success:"成功",
+  failed:"失败", waiting:"待确认"};
+let lastState = null;
+
+function fmtTs(t){ if(!t) return "-";
+  const d = new Date(t*1000);
+  return d.toLocaleTimeString("zh-CN",{hour12:false}) + "." + String(d.getMilliseconds()).padStart(3,"0"); }
+
+async function post(url, body){
+  try{
+    const r = await fetch(url, {method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify(body||{})});
+    const j = await r.json();
+    if(!r.ok) showErr(j.error || ("HTTP "+r.status)); else showErr("");
+  }catch(e){ showErr(String(e)); }
+  refresh();
+}
+function showErr(m){ document.getElementById("err").textContent = m || ""; }
+
+function saveConfig(){
+  const cfg = {};
+  for(const sid of STEP_ORDER){
+    cfg[sid] = {
+      timeout: parseFloat(document.getElementById("to-"+sid).value),
+      retries: parseInt(document.getElementById("rt-"+sid).value, 10)
+    };
+  }
+  post("/api/config", cfg);
+}
+
+function render(s){
+  lastState = s;
+  const run = s.run;
+  const b = document.getElementById("banner");
+  let text = "状态：" + (STATE_TEXT[run.state] || run.state);
+  let sub = "";
+  if(run.state === "success") sub = "重启后应用访问缓存成功，判定已恢复";
+  if(run.state === "failed")  sub = "演练失败";
+  if(run.state === "awaiting_confirm") sub = "重启结果未明，等待值班员确认";
+  if(run.state === "paused")  sub = "已停止派发后续步骤与重试";
+  b.className = "banner " + (STATE_CLASS[run.state] || "st-idle");
+  b.innerHTML = text + (sub ? `<small>${sub}</small>` : "");
+
+  const runningLike = ["running","paused"].includes(run.state);
+  document.getElementById("btn-start").disabled  = run.state !== "idle";
+  document.getElementById("btn-pause").disabled  = run.state !== "running";
+  document.getElementById("btn-resume").disabled = run.state !== "paused";
+  document.getElementById("btn-chaos-fail").disabled  = !runningLike;
+  document.getElementById("btn-chaos-delay").disabled = !runningLike;
+  document.getElementById("btn-save-config").disabled = run.state !== "idle";
+
+  let armed = "";
+  if(run.fail_next)  armed += '<span class="armed">已装配：下一步失败</span>';
+  if(run.delay_next) armed += '<span class="armed">已装配：回执延迟</span>';
+  document.getElementById("armed").innerHTML = armed;
+
+  // 待确认面板
+  const panel = document.getElementById("confirm-panel");
+  if(run.state === "awaiting_confirm"){
+    panel.style.display = "block";
+    const st = s.steps.find(x => x.step_id === "restart") || {};
+    document.getElementById("confirm-info").textContent =
+      `本次尝试：${run.confirm_attempt || "-"}；${st.detail || ""}；` +
+      `已用重试 ${st.retries_used}/${run.config.restart.retries}`;
+  } else panel.style.display = "none";
+
+  // 配置表（值班员正在编辑时不重绘，避免打断输入）
+  const editing = document.activeElement &&
+    /^(to|rt)-/.test(document.activeElement.id || "");
+  if(!editing){
+    const cfgBody = document.querySelector("#config-table tbody");
+    cfgBody.innerHTML = "";
+    for(const sid of STEP_ORDER){
+      const c = run.config[sid] || {timeout:"", retries:""};
+      const tr = document.createElement("tr");
+      tr.innerHTML = `<td>${STEP_NAMES[sid]}</td>
+        <td><input type="number" id="to-${sid}" min="0.5" max="60" step="0.5" value="${c.timeout}" ${run.state!=="idle"?"disabled":""}></td>
+        <td><input type="number" id="rt-${sid}" min="0" max="5" step="1" value="${c.retries}" ${run.state!=="idle"?"disabled":""}></td>`;
+      cfgBody.appendChild(tr);
+    }
+  }
+
+  // 步骤状态表
+  const stBody = document.querySelector("#steps-table tbody");
+  stBody.innerHTML = "";
+  s.steps.forEach((step, i) => {
+    const c = run.config[step.step_id] || {};
+    const tr = document.createElement("tr");
+    tr.innerHTML = `<td>${i+1}</td><td>${step.name}</td>
+      <td><span class="pill p-${step.status}">${STEP_STATUS[step.status]||step.status}</span></td>
+      <td>${step.retries_used}/${c.retries ?? "-"}</td>
+      <td>${c.timeout ?? "-"}</td>
+      <td>${step.detail || ""}</td>`;
+    stBody.appendChild(tr);
+  });
+
+  // 实际完成顺序
+  const ev = document.getElementById("events");
+  ev.innerHTML = s.events.map(e =>
+    `<div><span class="ts">${fmtTs(e.ts)}</span>${e.message}</div>`).join("");
+  ev.scrollTop = ev.scrollHeight;
+}
+
+async function refresh(){
+  try{
+    const r = await fetch("/api/state", {cache:"no-store"});
+    render(await r.json());
+  }catch(e){ /* 编排器暂不可达，下轮再试 */ }
+}
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>
